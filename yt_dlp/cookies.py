@@ -179,24 +179,29 @@ def _extract_firefox_cookies(profile, container, logger):
                 logger.debug(
                     f'Only loading cookies from firefox container "{container}", ID {container_id}')
                 cursor.execute(
-                    'SELECT host, name, value, path, expiry, isSecure FROM moz_cookies WHERE originAttributes LIKE ? OR originAttributes LIKE ?',
+                    'SELECT host, name, value, path, expiry, isSecure, originAttributes FROM moz_cookies WHERE originAttributes LIKE ? OR originAttributes LIKE ?',
                     (f'%userContextId={container_id}', f'%userContextId={container_id}&%'))
             elif container == 'none':
                 logger.debug('Only loading cookies not belonging to any container')
                 cursor.execute(
-                    "SELECT host, name, value, path, expiry, isSecure FROM moz_cookies WHERE NOT INSTR(originAttributes,'userContextId=')")
+                    "SELECT host, name, value, path, expiry, isSecure, originAttributes FROM moz_cookies WHERE NOT INSTR(originAttributes,'userContextId=')")
             else:
-                cursor.execute('SELECT host, name, value, path, expiry, isSecure FROM moz_cookies')
+                cursor.execute('SELECT host, name, value, path, expiry, isSecure, originAttributes FROM moz_cookies')
             jar = YoutubeDLCookieJar()
             with _create_progress_bar(logger) as progress_bar:
-                # Later cookies replace earlier ones, so persistent cookies take precedence
-                table = [(
+                # Pair each cookie with the number of its non-default origin attributes
+                table = [(sum(map(bool, cookie.get('originAttributes', {}).values())), (
                     cookie['host'], cookie.get('name', ''), cookie['value'],
                     cookie.get('path', '/'), None, cookie.get('secure', False),
-                ) for cookie in session_cookies]
-                table.extend(cursor.fetchall())
+                )) for cookie in session_cookies]
+                # The database stores them in the form of "^userContextId=1&partitionKey=..."
+                table.extend((origin_attributes.count('='), row) for *row, origin_attributes in cursor.fetchall())
+                # The same cookie can exist in several contexts (container, embedded third party, etc.)
+                # Later cookies replace earlier ones, so the default context has to be last.
+                # Within the same context, persistent cookies replace session cookies
+                table.sort(key=lambda item: item[0], reverse=True)
                 total_cookie_count = len(table)
-                for i, (host, name, value, path, expiry, is_secure) in enumerate(table):
+                for i, (_, (host, name, value, path, expiry, is_secure)) in enumerate(table):
                     progress_bar.print(f'Loading cookie {i: 6d}/{total_cookie_count: 6d}')
                     # FF142 upgraded cookies DB to schema version 16 and started using milliseconds for cookie expiry
                     # Ref: https://github.com/mozilla-firefox/firefox/commit/5869af852cd20425165837f6c2d9971f3efba83d
@@ -262,11 +267,7 @@ def _load_firefox_session_cookies(profile_dir, logger):
             logger.warning(f'Failed to read firefox session cookies from "{session_path}": {error_to_str(e)}')
             continue
         logger.debug(f'Found {len(session_cookies)} session cookies in: "{session_path}"')
-        # The same cookie can exist in several contexts (container, embedded third party, etc.)
-        # Sort the most specific contexts first so that they are replaced by the default one
-        return sorted(
-            session_cookies, reverse=True,
-            key=lambda cookie: sum(map(bool, cookie.get('originAttributes', {}).values())))
+        return session_cookies
 
     logger.debug('Could not find any firefox session cookies')
     return []

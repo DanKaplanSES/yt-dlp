@@ -297,11 +297,23 @@ class TestFirefoxCookies(unittest.TestCase):
             self._cookie('embedded', partitionKey='(https,example.org)'))
         self.assertEqual(self._extract_values(), ['first party'])
 
-    def test_persistent_cookie_takes_precedence(self):
+    def _insert_persistent(self, value, origin_attributes=''):
         with contextlib.closing(self._connect()) as db, db:
             db.execute(
                 'INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)',
-                ('', 'login', 'persistent', '.example.com', '/', 4102444800000, 1))
+                (origin_attributes, 'login', value, '.example.com', '/', 4102444800000, 1))
+
+    def test_default_context_takes_precedence(self):
+        self._write_session(self.RECOVERY, self._cookie('session'), self._cookie('work session', userContextId=2))
+        self._insert_persistent('work', '^userContextId=2')
+        self._insert_persistent('embedded', '^partitionKey=%28https%2Cexample.org%29')
+        self._insert_persistent('work embedded', '^userContextId=2&partitionKey=%28https%2Cexample.org%29')
+        self.assertEqual(self._extract_values(), ['session'])
+        self.assertEqual(self._extract_values('none'), ['session'])
+        self.assertEqual(self._extract_values('work'), ['work'])
+
+    def test_persistent_cookie_takes_precedence(self):
+        self._insert_persistent('persistent')
         self._write_session(self.RECOVERY, self._cookie('session'))
         cookie, = self._extract()
         self.assertEqual(cookie.value, 'persistent')
