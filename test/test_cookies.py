@@ -1,4 +1,9 @@
+import contextlib
 import datetime as dt
+import json
+import os
+import sqlite3
+import tempfile
 import unittest
 
 from yt_dlp import cookies
@@ -9,6 +14,7 @@ from yt_dlp.cookies import (
     WindowsChromeCookieDecryptor,
     _get_linux_desktop_environment,
     _LinuxDesktopEnvironment,
+    extract_cookies_from_browser,
     parse_safari_cookies,
     pbkdf2_sha1,
 )
@@ -169,6 +175,137 @@ class TestCookies(unittest.TestCase):
     def test_pbkdf2_sha1(self):
         key = pbkdf2_sha1(b'peanuts', b' ' * 16, 1, 16)
         self.assertEqual(key, b'g\xe1\x8e\x0fQ\x1c\x9b\xf3\xc9`!\xaa\x90\xd9\xd34')
+
+
+class TestFirefoxCookies(unittest.TestCase):
+    CLOSED = 'sessionstore.jsonlz4'
+    RECOVERY = 'sessionstore-backups/recovery.jsonlz4'
+    RECOVERY_BACKUP = 'sessionstore-backups/recovery.baklz4'
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.profile = tmpdir.name
+        self.warnings = []
+        os.mkdir(os.path.join(self.profile, 'sessionstore-backups'))
+        with contextlib.closing(self._connect()) as db, db:
+            db.execute('PRAGMA user_version = 17')
+            db.execute('CREATE TABLE moz_cookies (originAttributes, name, value, host, path, expiry, isSecure)')
+        self._write('containers.json', json.dumps({'identities': [{'name': 'work', 'userContextId': 2}]}).encode())
+
+    def _connect(self):
+        return sqlite3.connect(os.path.join(self.profile, 'cookies.sqlite'))
+
+    def _write(self, filename, data):
+        with open(os.path.join(self.profile, filename), 'wb') as f:
+            f.write(data)
+
+    def _write_session(self, filename, *cookies):
+        data = json.dumps({'cookies': cookies}).encode()
+        # An LZ4 block with a single sequence that consists only of literals
+        extra_length = len(data) - 15
+        block = b'\xf0' + b'\xff' * (extra_length // 255) + bytes([extra_length % 255]) + data
+        self._write(filename, b'mozLz40\0' + len(data).to_bytes(4, 'little') + block)
+
+    @staticmethod
+    def _cookie(value, **origin_attributes):
+        return {
+            'host': '.example.com', 'name': 'login', 'value': value, 'path': '/',
+            'originAttributes': {'userContextId': 0, 'partitionKey': '', **origin_attributes},
+        }
+
+    def _extract(self, container=None):
+        logger = Logger()
+        logger.warning = lambda message, *args, **kwargs: self.warnings.append(message)
+        return list(extract_cookies_from_browser('firefox', self.profile, logger, container=container))
+
+    def _extract_values(self, container=None):
+        return [cookie.value for cookie in self._extract(container)]
+
+    def test_no_session_file(self):
+        self.assertEqual(self._extract(), [])
+        self.assertEqual(self.warnings, [])
+
+    def test_session_cookie(self):
+        self._write_session(
+            self.RECOVERY, {**self._cookie('foo'), 'secure': True},
+            # Firefox omits properties that have their default value
+            {'host': 'localhost', 'value': 'bar'})
+        cookies = {cookie.domain: cookie for cookie in self._extract()}
+        self.assertEqual(len(cookies), 2)
+
+        cookie = cookies['.example.com']
+        self.assertEqual((cookie.name, cookie.value, cookie.path), ('login', 'foo', '/'))
+        self.assertTrue(cookie.secure)
+        self.assertIsNone(cookie.expires)
+
+        cookie = cookies['localhost']
+        self.assertEqual((cookie.name, cookie.value, cookie.path), ('', 'bar', '/'))
+        self.assertFalse(cookie.secure)
+
+    def test_compressed_session(self):
+        # Compressed with the reference LZ4 implementation, includes overlapping matches
+        self._write(self.RECOVERY, (
+            b'mozLz40\x00G\x02\x00\x00\xf10{"cookies": [{"host": ".example.com", "name": "session0", "valu'
+            b'\x15\x00\x1fa\x01\x00\x14\xf1 ", "path": "/", "secure": true, "originAttribut\x94\x00\xf1\x04'
+            b'{"userContextId": 0F\x00\xff\x04rtitionKey": ""}}, \xbe\x00\x16\x1f1\xbe\x00\xaa\x1f2\xbe\x00|P"}}]}'))
+        self.assertEqual(
+            {cookie.name: cookie.value for cookie in self._extract()},
+            {'session0': 'a' * 40, 'session1': 'a' * 40, 'session2': 'a' * 40})
+
+    def test_session_file_priority(self):
+        self._write_session('sessionstore-backups/previous.jsonlz4', self._cookie('previous'))
+        self.assertEqual(self._extract_values(), [])
+        for filename in (self.RECOVERY_BACKUP, self.RECOVERY, self.CLOSED):
+            self._write_session(filename, self._cookie(filename))
+            self.assertEqual(self._extract_values(), [filename])
+        self.assertEqual(self.warnings, [])
+
+    def test_invalid_session_file(self):
+        for data in (
+            b'',
+            b'{"cookies": []}',
+            b'mozLz40\0',
+            b'mozLz40\0\x02\0\0\0\x20{',  # truncated literals
+            b'mozLz40\0\x02\0\0\0\xf0',  # truncated length
+            b'mozLz40\0\x08\0\0\0\x10{\x01',  # truncated match offset
+            b'mozLz40\0\x05\0\0\0\x10{\0\0',  # match offset is zero
+            b'mozLz40\0\x05\0\0\0\x10{\x02\0',  # match offset is out of range
+            b'mozLz40\0\x03\0\0\0\x20{}',  # wrong size
+            b'mozLz40\0\x02\0\0\0\x20{{',  # invalid JSON
+        ):
+            with self.subTest(data=data):
+                self.warnings.clear()
+                self._write(self.RECOVERY, data)
+                self._write_session(self.RECOVERY_BACKUP, self._cookie('backup'))
+                self.assertEqual(self._extract_values(), ['backup'])
+                self.assertEqual(len(self.warnings), 1)
+
+    def test_session_containers(self):
+        self._write_session(
+            self.RECOVERY, self._cookie('default'), self._cookie('work', userContextId=2),
+            self._cookie('other', userContextId=22),
+            {**self._cookie('other only', userContextId=22), 'name': 'other'})
+        self.assertEqual(self._extract_values('work'), ['work'])
+        self.assertEqual(self._extract_values('none'), ['default'])
+        self.assertCountEqual(self._extract_values(), ['default', 'other only'])
+
+    def test_session_partitioned_cookie(self):
+        # A cookie set by an embedded third party must not replace the first party one
+        self._write_session(
+            self.RECOVERY, self._cookie('first party'),
+            self._cookie('embedded', partitionKey='(https,example.org)'))
+        self.assertEqual(self._extract_values(), ['first party'])
+
+    def test_persistent_cookie_takes_precedence(self):
+        with contextlib.closing(self._connect()) as db, db:
+            db.execute(
+                'INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('', 'login', 'persistent', '.example.com', '/', 4102444800000, 1))
+        self._write_session(self.RECOVERY, self._cookie('session'))
+        cookie, = self._extract()
+        self.assertEqual(cookie.value, 'persistent')
+        self.assertEqual(cookie.expires, 4102444800)
 
 
 class TestLenientSimpleCookie(unittest.TestCase):

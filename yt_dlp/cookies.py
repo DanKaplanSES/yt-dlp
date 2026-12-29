@@ -160,6 +160,13 @@ def _extract_firefox_cookies(profile, container, logger):
         if not isinstance(container_id, int):
             raise ValueError(f'could not find firefox container "{container}" in containers.json')
 
+    session_cookies = _load_firefox_session_cookies(os.path.dirname(cookie_database_path), logger)
+    if container is not None:
+        # The default container has ID 0
+        session_cookies = [
+            cookie for cookie in session_cookies
+            if cookie.get('originAttributes', {}).get('userContextId', 0) == (container_id or 0)]
+
     with tempfile.TemporaryDirectory(prefix='yt_dlp') as tmpdir:
         cursor = _open_database_copy(cookie_database_path, tmpdir)
         with contextlib.closing(cursor.connection):
@@ -182,7 +189,12 @@ def _extract_firefox_cookies(profile, container, logger):
                 cursor.execute('SELECT host, name, value, path, expiry, isSecure FROM moz_cookies')
             jar = YoutubeDLCookieJar()
             with _create_progress_bar(logger) as progress_bar:
-                table = cursor.fetchall()
+                # Later cookies replace earlier ones, so persistent cookies take precedence
+                table = [(
+                    cookie['host'], cookie.get('name', ''), cookie['value'],
+                    cookie.get('path', '/'), None, cookie.get('secure', False),
+                ) for cookie in session_cookies]
+                table.extend(cursor.fetchall())
                 total_cookie_count = len(table)
                 for i, (host, name, value, path, expiry, is_secure) in enumerate(table):
                     progress_bar.print(f'Loading cookie {i: 6d}/{total_cookie_count: 6d}')
@@ -229,6 +241,86 @@ def _firefox_cookie_dbs(roots):
     for root in map(os.path.abspath, roots):
         for pattern in ('', '*/', 'Profiles/*/'):
             yield from glob.iglob(os.path.join(root, pattern, 'cookies.sqlite'))
+
+
+def _load_firefox_session_cookies(profile_dir, logger):
+    """Session cookies are not in cookies.sqlite, Firefox only saves them as part of its session state"""
+    # Same order as Firefox, but without the backups that belong to older sessions
+    # Ref: https://github.com/mozilla-firefox/firefox/blob/main/browser/components/sessionstore/SessionFile.sys.mjs
+    for filename in (
+        'sessionstore.jsonlz4',  # Only exists after Firefox was closed
+        'sessionstore-backups/recovery.jsonlz4',  # Periodically updated while Firefox is running
+        'sessionstore-backups/recovery.baklz4',
+    ):
+        session_path = os.path.join(profile_dir, filename)
+        try:
+            with open(session_path, 'rb') as f:
+                session_cookies = json.loads(_decompress_mozlz4(f.read())).get('cookies', [])
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            logger.warning(f'Failed to read firefox session cookies from "{session_path}": {error_to_str(e)}')
+            continue
+        logger.debug(f'Found {len(session_cookies)} session cookies in: "{session_path}"')
+        # The same cookie can exist in several contexts (container, embedded third party, etc.)
+        # Sort the most specific contexts first so that they are replaced by the default one
+        return sorted(
+            session_cookies, reverse=True,
+            key=lambda cookie: sum(map(bool, cookie.get('originAttributes', {}).values())))
+
+    logger.debug('Could not find any firefox session cookies')
+    return []
+
+
+def _decompress_mozlz4(data):
+    """
+    Decompress Mozilla's container for a single LZ4 block
+
+    References:
+        - https://github.com/mozilla-firefox/firefox/blob/main/toolkit/components/lz4/lz4.cpp
+        - https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md
+    """
+    MAGIC = b'mozLz40\0'
+    if not data.startswith(MAGIC):
+        raise ValueError('not a mozLz4 file')
+
+    stream = io.BytesIO(data[len(MAGIC):])
+
+    def read(size):
+        result = stream.read(size)
+        if len(result) != size:
+            raise ValueError('truncated mozLz4 data')
+        return result
+
+    def read_length(length):
+        if length == 15:
+            while True:
+                extra_length = read(1)[0]
+                length += extra_length
+                if extra_length != 255:
+                    break
+        return length
+
+    decompressed_size = int.from_bytes(read(4), 'little')
+    output = bytearray()
+    while True:
+        token = read(1)[0]
+        output += read(read_length(token >> 4))
+        # The last sequence ends after its literals
+        if stream.tell() == len(data) - len(MAGIC):
+            break
+        offset = int.from_bytes(read(2), 'little')
+        if not 0 < offset <= len(output):
+            raise ValueError('invalid mozLz4 match offset')
+        match_length = read_length(token & 0xF) + 4
+        # The match overlaps with its own output if it is longer than the offset
+        match_start = len(output) - offset
+        match = output[match_start:match_start + match_length]
+        output += (match * (match_length // len(match) + 1))[:match_length]
+
+    if len(output) != decompressed_size:
+        raise ValueError('mozLz4 data has an unexpected size')
+    return bytes(output)
 
 
 def _get_chromium_based_browser_settings(browser_name):
