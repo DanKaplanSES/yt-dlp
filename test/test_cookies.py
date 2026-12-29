@@ -307,6 +307,16 @@ class TestFirefoxCookies(unittest.TestCase):
         self.assertEqual(cookie.value, 'persistent')
         self.assertEqual(cookie.expires, 4102444800)
 
+    def test_uncheckpointed_database_changes(self):
+        with contextlib.closing(self._connect()) as db:
+            db.execute('PRAGMA journal_mode = WAL')
+            with db:
+                db.execute(
+                    'INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    ('', 'login', 'persistent', '.example.com', '/', 4102444800000, 1))
+            # The connection has to stay open, closing it would move the changes into the main file
+            self.assertEqual(self._extract_values(), ['persistent'])
+
 
 class TestLenientSimpleCookie(unittest.TestCase):
     def _run_tests(self, *cases):

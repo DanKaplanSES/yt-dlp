@@ -1204,6 +1204,10 @@ def _config_home():
 def _open_database_copy(database_path, tmpdir):
     # cannot open sqlite databases if they are already in use (e.g. by the browser)
     database_copy_path = os.path.join(tmpdir, 'temporary.sqlite')
+    # Recent changes may only exist in the write-ahead log, which sqlite reads if it is next to the database.
+    # Copy it first, since its changes can be moved into the database and removed from the log at any time
+    with contextlib.suppress(FileNotFoundError):
+        shutil.copy(f'{database_path}-wal', f'{database_copy_path}-wal')
     shutil.copy(database_path, database_copy_path)
     conn = sqlite3.connect(database_copy_path)
     return conn.cursor()
